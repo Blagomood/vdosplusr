@@ -17,6 +17,20 @@
 #pragma pack(1)
 #endif
 */
+// ---- CWD save/restore around EXEC (emulates per-process CWD of real DOS) ----
+#define EXECCWD_BUF 512
+struct ExecCwdSave {
+	Bit16u parentPsp;
+	Bit8u  drive;
+	char   dir[EXECCWD_BUF];
+	};
+#define EXEC_CWD_STACK 8
+static ExecCwdSave execCwdStack[EXEC_CWD_STACK];
+static int execCwdTop = 0;
+Bit8u  exec_saved_drive = 2;
+char   exec_saved_dir[EXECCWD_BUF];
+Bit16u exec_parent_psp  = 0;
+bool   exec_cwd_saved   = false;
 struct EXE_Header {
 	Bit16u signature;																// EXE Signature MZ
 	Bit16u extrabytes;																// Bytes on the last page
@@ -108,6 +122,26 @@ void DOS_Terminate(Bit16u pspseg, bool tsr, Bit8u exitcode)
 	DOS_PSP curpsp(pspseg);
 	if (pspseg == curpsp.GetParent())
 		return;
+	if (execCwdTop > 0)																// Restore CWD of the parent (real DOS has per-process CWD)
+		{
+		Bit16u termParent = curpsp.GetParent();
+		for (int i = execCwdTop - 1; i >= 0; i--)
+			if (execCwdStack[i].parentPsp == termParent)
+				{
+				if (DOS_GetDefaultDrive() != execCwdStack[i].drive)
+					DOS_SetDefaultDrive(execCwdStack[i].drive);
+				char full[EXECCWD_BUF];			
+				if (execCwdStack[i].dir[0] == '\0')
+					sprintf(full, "%c:\\", 'A' + execCwdStack[i].drive);
+				else
+					sprintf(full, "%c:\\%s", 'A' + execCwdStack[i].drive, execCwdStack[i].dir);
+				DOS_ChangeDir(full);
+				for (int j = i; j < execCwdTop - 1; j++)							// Remove the matched entry
+					execCwdStack[j] = execCwdStack[j + 1];
+				execCwdTop--;
+				break;
+				}
+		}
 	if (!tsr)																		// Free Files owned by process
 		{
 		closeWinSearchByPSP(pspseg);													// Close pending Window search handles
@@ -400,6 +434,18 @@ bool DOS_Execute(char * name, PhysPt block_pt, Bit8u flags)
 										}
 								else												// No process handle returned
 									ret = errno;
+								if (exec_cwd_saved)												// Windows program won't pass DOS_Terminate - restore now
+									{
+									if (DOS_GetDefaultDrive() != exec_saved_drive)
+										DOS_SetDefaultDrive(exec_saved_drive);
+									char full[EXECCWD_BUF];
+									if (exec_saved_dir[0] == '\0')
+										sprintf(full, "%c:\\", 'A' + exec_saved_drive);
+									else
+										sprintf(full, "%c:\\%s", 'A' + exec_saved_drive, exec_saved_dir);
+									DOS_ChangeDir(full);
+									exec_cwd_saved = false;
+									}
 								DOS_SetError(ret);
 								return ret == 0;
 								}
@@ -542,8 +588,12 @@ if (DOS_GetMemAllocStrategy()&0xc0)				// If to load in UMB
 	if (!is4DOS)
 		DOS_CloseFile(fhandle);
 
+
 	if (flags == OVERLAY)
+		{
+		exec_cwd_saved = false;														// No new process - snapshot stays unused
 		return true;																// Everything done for overlays
+		}
 
 	if (!progSwapped)
 	{
@@ -570,6 +620,17 @@ if (DOS_GetMemAllocStrategy()&0xc0)				// If to load in UMB
 		// Save the SS:SP on the PSP of calling program
 		callpsp.SetStack(RealMakeSeg(ss, reg_sp));
 		reg_sp += 18;
+		if (exec_cwd_saved)																// Push caller's CWD (captured before Force-CWD)
+			{
+			if (execCwdTop < EXEC_CWD_STACK)
+				{
+				execCwdStack[execCwdTop].parentPsp = dos.psp();
+				execCwdStack[execCwdTop].drive = exec_saved_drive;
+				strcpy(execCwdStack[execCwdTop].dir, exec_saved_dir);
+				execCwdTop++;
+				}
+			exec_cwd_saved = false;
+			}
 		// Switch the psp's
 		dos.psp(pspseg);
 		DOS_PSP newpsp(dos.psp());
@@ -595,6 +656,17 @@ if (DOS_GetMemAllocStrategy()&0xc0)				// If to load in UMB
 		DOS_PSP callpsp(dos.psp());
 		// Save the SS:SP on the PSP of calling program
 		callpsp.SetStack(RealMakeSeg(ss, reg_sp));
+		if (exec_cwd_saved)																// Push caller's CWD (captured before Force-CWD)
+			{
+			if (execCwdTop < EXEC_CWD_STACK)
+				{
+				execCwdStack[execCwdTop].parentPsp = dos.psp();
+				execCwdStack[execCwdTop].drive = exec_saved_drive;
+				strcpy(execCwdStack[execCwdTop].dir, exec_saved_dir);
+				execCwdTop++;
+				}
+			exec_cwd_saved = false;
+			}
 		// Switch the psp's and set new DTA
 		dos.psp(pspseg);
 		DOS_PSP newpsp(dos.psp());

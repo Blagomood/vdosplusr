@@ -189,6 +189,11 @@ bool DOS_Break() {
 bool do_debug = false;
 Bit32u deb_address = 0;
 
+
+extern bool   exec_cwd_saved;
+extern Bit8u  exec_saved_drive;
+extern char   exec_saved_dir[512];
+extern Bit16u exec_parent_psp;
 static Bitu DOS_21Handler(void) {
     if (((reg_ah != 0x50) && (reg_ah != 0x51) && (reg_ah != 0x62) && (reg_ah != 0x64)) && (reg_ah < 0x6c))
         if (dos.psp() != 0)                                                            // No program loaded yet?
@@ -890,7 +895,33 @@ vpLog("INT21/3b: CHDIR '%s'", name1);
                 // Force CWD to the program's directory before EXEC.
                 // Dos Navigator 6.4.0 corrupts CWD via LFN CHDIR; this ensures overlay/data files
                 // are found relative to the EXE location.
+                // Skip this when the file manager itself is being (re)started (DN.COM/DN.PRG)
+                bool isDNexec = false;
+                bool isDNprg = false;   // swap-restart of DN itself: keep the launch dir
                 {
+                    char cleanName[DOSNAMEBUF];
+                    char *p1 = name1, *p2 = cleanName;
+                    while (*p1) {
+                        if (*p1 != '\"')
+                            *p2++ = *p1;
+                        p1++;
+                    }
+                    *p2 = 0;
+                    int nl = (int)strlen(cleanName);
+                    if (nl > 7 && stricmp(cleanName + nl - 7, "\\DN.PRG") == 0)
+                        { isDNexec = true; isDNprg = true; }
+                    else if (nl > 7 && stricmp(cleanName + nl - 7, "\\DN.COM") == 0)
+                        isDNexec = true;
+                }
+                // Save CWD of the caller before EXEC (real DOS has per-process CWD),
+                // but not for the DN.PRG swap-restart: the launch dir must survive it
+                if (!isDNprg) {
+                    exec_parent_psp = dos.psp();
+                    exec_saved_drive = DOS_GetDefaultDrive();
+                    DOS_GetCurrentDir(exec_saved_drive + 1, exec_saved_dir, false);  // +1: GetCurrentDir wants 0=default,1=A
+                    exec_cwd_saved = true;
+                }
+                if (!isDNexec) {
                     char dir_path[DOSNAMEBUF];
                     strcpy(dir_path, name1);
                     char *last_slash = strrchr(dir_path, '\\');
@@ -900,6 +931,16 @@ vpLog("INT21/3b: CHDIR '%s'", name1);
                     }
                 }
                 if (!DOS_Execute(name1, SegPhys(es) + reg_bx, reg_al)) {
+                    // Program didn't start - undo the forced CHDIR
+                    exec_cwd_saved = false;
+                    if (DOS_GetDefaultDrive() != exec_saved_drive)
+                        DOS_SetDefaultDrive(exec_saved_drive);
+                    char full[DOSNAMEBUF];
+                    if (exec_saved_dir[0] == '\0')
+                        sprintf(full, "%c:\\", 'A' + exec_saved_drive);
+                    else
+                        sprintf(full, "%c:\\%s", 'A' + exec_saved_drive, exec_saved_dir);
+                    DOS_ChangeDir(full);
                     reg_ax = dos.errorcode;
                     CALLBACK_SCF(true);
                 } else
